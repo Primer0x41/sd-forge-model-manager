@@ -363,7 +363,8 @@ def on_ui_settings():
             DEFAULT_DUPLICATE_ACTION, "Duplicate Handling Policy",
             gr.Dropdown, {"choices": [
                 "Auto-number (e.g. model - Duplicate 1.safetensors)",
-                "Skip renaming on conflict"
+                "Skip renaming on conflict",
+                "Remove duplicate"
             ]},
             section=section
         ))

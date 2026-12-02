@@ -32,10 +32,10 @@ def sanitize_filename(name: str, max_length: int = 200) -> str:
         ext = ""
 
     import unicodedata
-    normalized = unicodedata.normalize('NFC', str(process_name))
+    normalized = unicodedata.normalize('NFKD', str(process_name)).encode('ascii', 'ignore').decode('ascii')
 
-    # Remove Windows filesystem reserved characters (< > : " / \ | ? * and control chars)
-    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', ' ', normalized)
+    # Strip non-ASCII / special characters (keeps ASCII letters, digits, spaces, dots, underscores, hyphens)
+    clean = re.sub(r'[^A-Za-z0-9 ._-]', ' ', normalized)
 
     # Normalize whitespace
     clean = re.sub(r'\s+', ' ', clean).strip(' ._-')
@@ -118,11 +118,11 @@ def generate_model_filename(
 
 def generate_display_name(model_name: str, version_name: str = "") -> str:
     """
-    Generate sanitized "Model Only" display name (e.g. 'Cyber Realistic').
+    Generate "Model Only" display name, preserving emojis and special characters.
     Strips trailing version if present in model_name.
     """
-    clean_model = sanitize_filename(model_name or "")
-    clean_version = sanitize_filename(version_name or "")
+    clean_model = (model_name or "").strip()
+    clean_version = (version_name or "").strip()
     if clean_version and clean_version.lower() != clean_model.lower():
         if clean_model.lower().endswith(clean_version.lower()):
             clean_model = clean_model[:-len(clean_version)].rstrip(' _-')
@@ -263,10 +263,11 @@ class FileOperations:
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"Model file not found: {filepath}")
 
-        # Sanitize new_name to only allow renaming in the same folder (prevent traversal)
-        clean_new_name = os.path.basename(new_name)
-        if not clean_new_name or clean_new_name in ('.', '..'):
+        # Sanitize new_name to only allow renaming in the same folder (prevent traversal) and strip special chars
+        raw_new_name = os.path.basename(new_name)
+        if not raw_new_name or raw_new_name in ('.', '..'):
             raise ValueError("Invalid new filename")
+        clean_new_name = sanitize_filename(raw_new_name)
 
         directory = os.path.dirname(filepath)
         _, ext = os.path.splitext(filepath)
@@ -398,7 +399,15 @@ class FileOperations:
             except Exception as e:
                 logger.error(f"Failed to delete sidecar {os.path.basename(sidecar)}: {e}")
 
-    def sort_into_subfolder(self, filepath: str, category: str, base_directory: str = None) -> str:
+    def sort_into_subfolder(
+        self,
+        filepath: str,
+        category: str,
+        base_directory: str = None,
+        duplicate_action: str = "auto_number",
+        source_hash: Optional[str] = None,
+        hash_engine = None
+    ) -> str:
         """
         Move model + sidecars into a subfolder named by category relative to base_directory.
         Returns new model filepath.
@@ -423,8 +432,41 @@ class FileOperations:
         new_filepath = os.path.join(target_dir, filename)
 
         if os.path.exists(new_filepath):
-            logger.warning(f"Target model already exists in subfolder: {filename} in '{safe_category}', skipping move")
-            return filepath
+            is_confirmed_dup = False
+            if hash_engine is not None:
+                try:
+                    target_hash = hash_engine.get_hash(new_filepath, algo="sha256")
+                    src_hash = source_hash or hash_engine.get_hash(filepath, algo="sha256")
+                    if src_hash and target_hash and src_hash.lower() == target_hash.lower():
+                        is_confirmed_dup = True
+                        logger.warning(
+                            f"[model-manager] Binary duplicate detected: '{filename}' in root has identical SHA256 to '{safe_category}/{filename}'"
+                        )
+                except Exception as e:
+                    logger.debug(f"Hash comparison on subfolder collision failed: {e}")
+
+            action_lower = (duplicate_action or "").lower()
+            if "remove" in action_lower and is_confirmed_dup:
+                logger.info(f"Removing confirmed duplicate '{filename}' from root (matches '{safe_category}/{filename}')")
+                self.delete_model(filepath)
+                return ""
+
+            if "skip" in action_lower:
+                logger.warning(f"Target model already exists in subfolder: {filename} in '{safe_category}', keeping '{filename}' in root")
+                return filepath
+
+            stem, ext = os.path.splitext(filename)
+            dup_candidate = f"{stem} - Duplicate 1{ext}"
+            renamed_fp = self.rename_model(
+                filepath,
+                dup_candidate,
+                resolve_duplicates=True,
+                duplicate_action=duplicate_action,
+                source_hash=source_hash,
+                hash_engine=hash_engine
+            )
+            logger.info(f"Target '{safe_category}/{filename}' already exists; kept duplicate in root as '{os.path.basename(renamed_fp)}'")
+            return renamed_fp
 
         # Get sidecars before moving main file
         sidecars = self._get_associated_files(filepath)

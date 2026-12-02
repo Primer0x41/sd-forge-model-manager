@@ -94,7 +94,15 @@ class ScannerOrchestrator:
     def _now_iso(self) -> str:
         return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
-    def _run_sorting_logic(self, filepath: str, model_type: str, metadata: Any, directory: str) -> str:
+    def _run_sorting_logic(
+        self,
+        filepath: str,
+        model_type: str,
+        metadata: Any,
+        directory: str,
+        duplicate_action: str = "auto_number",
+        source_hash: Optional[str] = None
+    ) -> str:
         """Helper to run category-based LoRA sorting logic."""
         if model_type != "LoRA":
             return filepath
@@ -150,7 +158,14 @@ class ScannerOrchestrator:
 
             filename = os.path.basename(filepath)
             logger.debug(f"Auto-sorting LoRA '{filename}' (matched tag: '{matched_tag}') to '{matched_category}'")
-            return self.file_ops.sort_into_subfolder(filepath, matched_category, directory)
+            return self.file_ops.sort_into_subfolder(
+                filepath,
+                matched_category,
+                directory,
+                duplicate_action=duplicate_action,
+                source_hash=source_hash,
+                hash_engine=self.hash_engine
+            )
         else:
             filename = os.path.basename(filepath)
             logger.debug(f"LoRA '{filename}' tags {tags} have no category matches, keeping at root")
@@ -420,8 +435,15 @@ class ScannerOrchestrator:
                 root_dir = get_model_root(filepath)
                 loop = asyncio.get_running_loop()
                 final_filepath = await loop.run_in_executor(
-                    None, self._run_sorting_logic, filepath, model_type, metadata, root_dir
+                    None, self._run_sorting_logic, filepath, model_type, metadata, root_dir, duplicate_action, sidecar_sha256
                 )
+                if not final_filepath:
+                    try:
+                        from scripts.model_manager import invalidate_metadata_cache
+                        invalidate_metadata_cache(filepath)
+                    except Exception:
+                        pass
+                    return ScanResult(filepath=filepath, status="duplicate_removed", message=f"Removed confirmed duplicate '{filename}'")
                 if final_filepath != filepath:
                     try:
                         from scripts.model_manager import invalidate_metadata_cache
